@@ -5,19 +5,25 @@ deciders: Olivia, Montana, Alicia
 consulted: Eric, Patrick, Kevin Fox (EMSL), Tim Boe (EMSL), Derek Lilienthal (PNNL-Research computing)
 informed: AI squad
 ---
-# Agent containerization
+# Agent Sandboxing
 
 ## Context and Problem Statement
 
-We are developing agents built with the Claude Agent SDK for user facing, prod features. We have an agentic process for metadata mapping and for the suggestor tool, with plans for an agentic chat capability. The agent(s) take in submission data and user-submitted CSVs. Skills direct the agent(s) to run our code (through a CLI), but we cannot stop it from writing and running its own, arbitrary code. The agent calls Claude through GCP Vertex AI.
+We are building AI agents that we think will make it easier for people to submit metadata to NMDC. The AI agents will come into play when people use certain features of the Submission Portal. AI agents are dynamic computer programs that can access large language models (LLMs) and do other things. As a team, this would be our first time deploying AI agents to our production environment. We want to make sure we deploy and operate them in a prudent manner, with considerations of cost, security, privacy, maintenance, and more.
 
-Individual users sign up and create submissions/sessions under their own account. For the suggestor tool, they can share a submission with specific other users and grant them edit permission. A session must only ever reach the submission it was opened for, with the permissions of the user who opened it. It must never reach anyone else's or any other submission’s data. Same with metadata mapper sessions.
+We are building the AI agents using the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview). The LLM that we currently have the agents accessing is Anthropic's [Claude](https://claude.com/), which they access via the Google Cloud [Vertex AI](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/appliance/apis/service/vertex-ai/vertex-ai-api-overview#client_libraries).
 
-Our environment holds sensitive credentials: GCP service account credentials (including the one used to call Vertex AI), Langfuse credentials and database credentials. Concurrency is currently estimated to be less than 100 sessions.
+We currently have an agentic process for the **metadata mapper** and for the **[metadata suggestor tool](https://github.com/microbiomedata/nmdc-metadata-suggestor-ai-tool)**. We are planning to also introduce an agentic chat feature. The underlying agent (or agents) will take in submission data and other data.
 
-How do we run the agent so that a misbehaving or manipulated session cannot read our credentials, reach other users' data, or disrupt other users' sessions?
+While agent [skills](https://agentskills.io/home) can be used to influence the behavior of the agent, they are insufficient for preventing the agent from doing other things. The latter includes writing and running arbitrary computer programs, sending data to arbitrary servers, and incurring monetary costs by excessively accessing third-party LLMs.
 
-Storing data in a database instead of on a local disk does not answer this. Isolation will decide what the agent can touch. Because the agent can run arbitrary commands, it can touch anything its container can reach: credentials, other sessions' files, internal services and the network.
+**Access:** Individual Submission Portal users can create submissions under their own user accounts, and can also share those submissions with other users, granting them "Edit" access to them. An agentic [session](https://code.claude.com/docs/en/agent-sdk/sessions) must only ever access the submission it was initiated for, and only with the permissions of the user who initiated the session. It must never access any other submissions.
+
+**Security:** Our production environment contains some sensitive values: GCP service account credentials (including for the service account used to access [Vertex AI](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/application/ao-user/vertex-ai-overview)), [Langfuse](https://langfuse.com/) credentials, and database credentials.
+
+**Concurrency**: Concurrency is currently estimated to be fewer than 100 sessions at any time.
+
+It is in this context that we ask ourselves: How will we run the agent so that a misbehaving or manipulated session cannot exfiltrate credentials, reach other users' data, interfere with other users' sessions, etc.?
 
 ## Decision Drivers
 
