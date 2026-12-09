@@ -33,7 +33,7 @@ It is in this context that we ask ourselves: How will we run the agent so that a
 * Resource isolation: one runaway session must not slow down or crash others.
 * Cost for compute time/infra: start simple, pay little when no one is using it.
 * Cost for engineering time: developing expertise (feature development and hosting); building, testing, and maintaining the system; supporting developers and end users.
-* Fits into our stack: Python, GCP, Kubernetes, model access through Vertex AI.
+* Fits into our stack: Python, GCP, model access through Vertex AI.
 * Support both one-shot jobs (metadata mapper, suggestions) and chat with resumes/resuming.
 * Testable locally before deploying.
 
