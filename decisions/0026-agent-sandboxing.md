@@ -13,7 +13,7 @@ We are building AI agents that we think will make it easier for people to submit
 
 We are building the AI agents using the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview). The LLM that we currently have the agents accessing is Anthropic's [Claude](https://claude.com/), which they access via the Google Cloud [Vertex AI](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/appliance/apis/service/vertex-ai/vertex-ai-api-overview#client_libraries).
 
-We currently have an agentic process for the **metadata mapper** and for the **[metadata suggestor tool](https://github.com/microbiomedata/nmdc-metadata-suggestor-ai-tool)**. We are planning to also introduce an agentic chat feature. The underlying agent (or agents) will take in submission data and other data.
+We currently have an agentic process for the **[metadata mapper](https://github.com/microbiomedata/nmdc-metadata-suggestor-ai-tool/tree/main/src/nmdc_metadata_suggestor_ai_tool/metadata_mapper)** and for the **[metadata suggestor tool](https://github.com/microbiomedata/nmdc-metadata-suggestor-ai-tool)**. We are planning to also introduce an agentic chat feature. The underlying agent (or agents) will take in submission data and other data.
 
 While agent [skills](https://agentskills.io/home) can be used to influence the behavior of the agent, they are insufficient for preventing the agent from doing other things. The latter includes writing and running arbitrary computer programs, sending data to arbitrary servers, and incurring monetary costs by excessively accessing third-party LLMs.
 
