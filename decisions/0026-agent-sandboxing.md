@@ -1,6 +1,6 @@
 ---
 status: proposed
-date: 2026-10-21
+date: 2026-12-09
 deciders: Olivia, Montana, Alicia
 consulted: Eric, Patrick, Kevin Fox (EMSL), Tim Boe (EMSL), Derek Lilienthal (PNNL-Research computing)
 informed: AI squad
@@ -29,7 +29,7 @@ It is in this context that we ask ourselves: How will we run the agent so that a
 
 * Untrusted code execution: the agent runs commands and processes user-provided data that could contain hidden instructions (prompt injection).
 * Per-user, per-submission data isolation: a session can reach only the submission it was opened for, and only with its user's permissions. This includes shared submissions.
-* Credential protection: GCP service account, Langfuse and database credentials must never be readable by agent-run code.
+* Credential protection: GCP service account, Langfuse, and database credentials must never be readable by agent-run code (or must be strictly least-privilege and tightly scoped/isolated).
 * Resource isolation: one runaway session must not slow down or crash others.
 * Cost for compute time/infra: start simple, pay little when no one is using it.
 * Cost for engineering time: developing expertise (feature development and hosting); building, testing, and maintaining the system; supporting developers and end users.
@@ -55,14 +55,25 @@ It is in this context that we ask ourselves: How will we run the agent so that a
 
 Chosen option: "Option 9: E2B Embed (self-hosted on GCP VM)", because it provides the best balance of strong session isolation, engineering effort, data residency, and cost.
 
-E2B Embed lets us run isolated agent sandboxes inside our own GCP infrastructure on a Compute Engine VM without building and maintaining custom container orchestration from scratch (Option 3). Compared to E2B's managed tiers, it keeps all user submission data inside our GCP environment (unlike E2B Cloud) and avoids prohibitive licensing costs (E2B BYOC starts at a $90k/year minimum). Compared to other open-source options (Agent Substrate, OpenSandbox), E2B Embed is easier to manage and more feature-rich out of the box, without waiting on pre-1.0 or unreleased Google offerings (Substrate, ACE).
+E2B Embed lets us run isolated microVM agent sandboxes inside our own GCP infrastructure on a Compute Engine VM without building and maintaining custom container orchestration from scratch (Option 3). Compared to E2B's managed tiers, it keeps all user submission data inside our GCP environment (unlike E2B Cloud) and avoids prohibitive licensing costs (E2B BYOC starts at a $90k/year minimum). Compared to other open-source options (Agent Substrate, OpenSandbox), E2B Embed is easier to manage and more feature-rich out of the box, without waiting on pre-1.0 or unreleased Google offerings (Substrate, ACE).
 
-### Key Design Choices and Open Architecture Items
+### Key Design Choices
 
-* **Self-hosted sandbox runtime on a GCP VM (with nested virtualization):** E2B Embed requires nested virtualization to run microVM sandboxes, so it is deployed on a Compute Engine VM with nested virtualization enabled (rather than GKE Autopilot). This keeps all user data, CSVs, and agent execution inside our GCP project.
-* **Per-session isolation:** Each metadata mapping job, suggestor run, or chat session runs in its own isolated microVM sandbox, preventing cross-user data access and resource contention.
-* **Credential protection and model/observability access (in progress):** Because E2B Embed does not include E2B's built-in proxy management, we cannot rely on E2B to inject or hide credentials automatically. Our planned approach is a combination of **short-lived, scoped API keys** and/or **our own lightweight proxy/control service** to keep GCP service account, Vertex AI, Langfuse, and database credentials out of agent-accessible sandboxes.
-* **Application-enforced permissions:** Our backend continues to handle user authentication and per-submission authorization checks (including shared submissions) on every request so revoked access takes effect immediately.
+* **Self-hosted E2B Embed on a GCP VM (nested virtualization):** E2B Embed requires nested virtualization to run microVM sandboxes, so it is deployed on a GCP Compute Engine VM inside our VPC (rather than GKE Autopilot). User data, CSVs, and agent execution stay within our GCP project.
+* **Standalone orchestrator service in the same VPC:** A lightweight containerized FastAPI service (`agent_service`) will be hosted as its own service inside the same GCP VPC as the E2B Embed VM. It manages sandbox creation, concurrency limits, input upload, and result retrieval.
+* **Two-stage Docker → E2B template build:** Because self-hosted E2B Embed runs template build steps on an ~800 MB rootfs (too small for our ~611 MB Python venv + bundled Claude CLI), we pre-build a Docker image (`docker/e2b-agent-base.Dockerfile`) containing Python 3.12, locked dependencies (`/opt/nmdc/.venv`), `.claude/skills/`, the bundled Claude CLI, and a warmed ~600 MB ENVO SQLite cache, then build versioned E2B templates from that image. `.dockerignore` ensures no credentials are baked into the image.
+  * *Registry option:* Currently images are pushed to a VPC-private `registry:2` container (`:5000`, closed off from the public internet) on the Embed VM; moving to GCP Artifact Registry remains an option if/when permissions and operational needs warrant it.
+* **Default-deny egress with explicit per-pipeline allowlist:** Every sandbox is created with `deny_out: [ALL_TRAFFIC]` and a pipeline-specific `allow_out` list:
+  * `mapper`: `*.googleapis.com` and Langfuse only.
+  * `env-triad`, `recommendation`, `agentic`: `*.googleapis.com`, Langfuse, and an explicit allowlist of scientific/DOI publication APIs (e.g., Crossref, DataCite, OpenAlex, PubMed/NCBI, OSTI, EuropePMC, Zenodo, Figshare, Dryad, etc.).
+* **Request style & sandbox lifecycle:**
+  * Production will use an **async job-ID / polling pattern** (rather than holding HTTP connections open for long-running agent runs).
+  * We plan to use E2B's **pause/resume** capability rather than immediately killing sandboxes on completion, starting with a ~30-minute lifespan to support resumable/chat workflows while still enforcing bounded lifetimes.
+* **Application-enforced permissions:** Our backend handles user authentication and checks per-submission permissions (including shared submissions) on every request so revoked sharing takes effect immediately. Database credentials never enter agent sandboxes.
+* **Credential protection for Vertex AI & Langfuse (open design question):** Because E2B Embed does not include E2B's built-in egress proxy/secret injection, we keep both Vertex AI and Langfuse credentials strictly least-privilege and are evaluating two approaches for production:
+  1. A **rotating least-privilege credential / API key process**, or
+  2. An **internal proxy** inside the VPC (e.g., LiteLLM or a custom proxy) that holds the Vertex AI and Langfuse credentials so they never enter sandboxes.
+* **Local developer sandboxing:** Developers can use `nono` locally (documented in `docs/agent-sandboxing-with-nono.md`) to sandbox the VS Code Claude Code extension and local debugger runs.
 
 ### Consequences
 
@@ -70,21 +81,22 @@ E2B Embed lets us run isolated agent sandboxes inside our own GCP infrastructure
 * Good, because we get strong hardware-level per-session isolation (microVMs with separate kernels, filesystems, and resource boundaries) without building and maintaining our own Kubernetes pod lifecycle and cleanup orchestration.
 * Good, because it avoids the $90k/year minimum cost of E2B BYOC while also reducing the ongoing engineering and staffing overhead of DIY orchestration (Option 3).
 * Good, because E2B Embed is more mature, easier to manage, and more feature-rich than competing open-source options (OpenSandbox, Agent Substrate).
-* Good, because it supports both one-shot jobs (metadata mapper, suggestor) and stateful/resumable workflows needed for future agentic chat.
-* Bad, because E2B Embed does not include E2B's built-in proxy management, so we must design and maintain our own credential-isolation layer (scoped API keys and/or a custom proxy for Vertex AI and Langfuse).
-* Bad, because E2B Embed requires nested virtualization, which prevents running it on GKE Autopilot and constrains us to specific GCP Compute Engine VM machine families—meaning we must manage VM lifecycle, patching, and scaling ourselves and pay baseline VM cost even when idle.
-* Bad, because we take on a dependency on E2B's open-source/embed runtime, which could diverge in features from their paid Cloud/BYOC offerings over time.
-* Neutral, because we still need to verify local development ergonomics and confirm VM sizing/scaling characteristics for our <100 concurrent session target during the proof of concept.
+* Good, because built-in pause/resume supports both one-shot jobs (metadata mapper, suggestor) and future resumable chat sessions.
+* Good, because default-deny egress with explicit per-pipeline allowlists limits outbound network exposure while still allowing required scientific metadata/DOI lookups.
+* Bad, because E2B Embed does not include E2B's built-in proxy management, leaving us to implement and maintain either credential rotation or an internal proxy for Vertex AI and Langfuse.
+* Bad, because E2B Embed requires nested virtualization, which rules out GKE Autopilot and ties us to specific GCP Compute Engine VM machine families—meaning we must manage VM patching, monitoring, and scaling ourselves and pay baseline VM cost even when idle.
+* Bad, because Embed's ~800 MB template build disk requires maintaining a two-stage Docker-image-to-E2B-template build workflow (bug reported to E2B).
+* Bad, because we take on a dependency on E2B's self-hosted/embed runtime, which could diverge in features from their commercial Cloud/BYOC offerings over time.
 
 ## Validation
 
 Implementation and compliance with this ADR will be validated through a proof of concept (PoC) and security review before production rollout:
 
-* **Deployment & stack fit:** Deploy E2B Embed on a GCP VM (and confirm local dev/testing workflow) and verify Claude Agent SDK execution against GCP Vertex AI.
+* **Deployment & stack fit:** Verify end-to-end execution of all pipelines (`mapper`, `env-triad`, `recommendation`, `agentic`) on the GCP VM E2B Embed deployment against GCP Vertex AI.
 * **Multi-user isolation test:** Run concurrent sessions for multiple users and verify that a session cannot read another user's files, environment, or submission data—including verifying that revoked submission sharing takes effect immediately.
-* **Credential isolation check:** Attempt to exfiltrate GCP service account, Vertex AI, Langfuse, and database credentials from arbitrary code executed inside a sandbox, confirming that real secrets are unreachable (via scoped keys and/or our proxy).
-* **Network & resource limits:** Verify egress restrictions (no unauthorized internet, GCE metadata server, or direct database access) and confirm that a runaway CPU/memory process in one sandbox does not degrade other active sessions.
-* **Lifecycle & chat resume:** Confirm one-shot job teardown/cleanup and verify session persistence/resume behavior for chat workloads.
+* **Credential & metadata-server check:** Verify that database credentials are never present in sandboxes, validate the final chosen approach (key rotation vs. internal proxy) for Vertex AI and Langfuse credentials, and confirm that sandboxes cannot reach the GCE metadata server (`169.254.169.254`) to steal OAuth tokens for the host VM's GCP service account (tested via `curl` from inside a sandbox, with the Embed VM itself also restricted to a least-privilege service account).
+* **Network & resource limits:** Verify default-deny egress blocks unauthorized internet and internal VPC hosts while permitting allowlisted publication APIs, and confirm that a runaway CPU/memory process in one sandbox does not degrade other active sessions.
+* **Async polling & pause/resume lifecycle:** Validate async job submission/polling, ~30-minute sandbox lifespans, pause/resume behavior for chat workloads, and guaranteed cleanup of expired/failed sandboxes.
 
 ## Pros and Cons of the Options
 
@@ -105,7 +117,7 @@ Each session runs inside a nono sandbox within one shared container.
 
 * Good, because it is lightweight, with no per-session infrastructure.
 * Good, because file access restrictions are enforced by the operating system and cannot be undone by the agent.
-* Good, because it is useful as an extra layer inside Option 3.
+* Good, because it is useful for local developer sandboxing or as an extra defense-in-depth layer.
 * Bad, because all sessions still share one operating system kernel, which is a weaker boundary than recommended for untrusted code.
 * Bad, because network restrictions require recent Linux kernels, which depends on our node setup.
 * Bad, because the tool is young and its security review is still in progress.
@@ -122,7 +134,7 @@ One isolated, temporary container per session on GKE Autopilot with gVisor, mana
 * Good, because it can be tested locally on a laptop Kubernetes cluster.
 * Good, because the Kubernetes Agent Sandbox open-source project could replace parts of our control service later if it matures.
 * Bad, because we build and maintain the orchestration ourselves (staffing, new expertise).
-* Bad, because of the startup wait.
+* Bad, because of the startup wait (1–2 minutes when scaling up).
 * Bad, because if using GKE Sandbox, it may tightly couple the functionality to GCP.
 
 ### Option 4: Managed sandbox platform (Daytona, Modal, Northflank, Claude Managed Agents)
@@ -138,7 +150,7 @@ One isolated, temporary container per session on GKE Autopilot with gVisor, mana
 ### Option 5: On-demand containers via Google Cloud Run
 
 * Good, because Google Cloud Run simplifies some things compared to GKE.
-* Bad, because even if we can configure the containers to remain running between requests, Google doesn’t guarantee that traffic from a given user will be routed to the same container across requests.
+* Bad, because even if we can configure the containers to remain running between requests, Google doesn't guarantee that traffic from a given user will be routed to the same container across requests.
 
 ### Option 6: Agent Substrate (open source, self-managed on GKE)
 
@@ -184,9 +196,9 @@ A general-purpose sandbox platform from the Agentic AI Foundation (AAIF), with a
 
 ### Option 8: Agent Compute Engine (ACE, managed Google service)
 
-A managed microVM service built for agents. It already runs Gemini's agent workloads. It's announced but not yet available (preview "in the coming months").
+A managed microVM service built for agents. It already runs Gemini's agent workloads. It was announced in October 2026 but is not yet available (preview "in the coming months").
 
-* Good, because it offers the strongest isolation of the three—each agent gets a hardware-isolated Cloud Hypervisor microVM with its own kernel, running on Google's Titanium hardware.
+* Good, because it offers the strongest isolation of the Google options—each agent gets a hardware-isolated Cloud Hypervisor microVM with its own kernel, running on Google's Titanium hardware.
 * Good, because it is fully managed—no controllers, gateways, or node daemons for us to run.
 * Good, because no secrets in the sandbox is built in—each agent has its own verified identity, uses short-lived credentials, and gets service credentials added outside the microVM.
 * Good, because idle handling is built in—idle microVMs are paused and quickly restored from checkpoints.
@@ -206,12 +218,13 @@ A managed microVM service built for agents. It already runs Gemini's agent workl
 Self-hosted version of the E2B sandbox runtime deployed on a GCP Compute Engine VM with nested virtualization enabled (<https://github.com/e2b-dev/runtime>).
 
 * Good, because all user data and agent execution stay on our own GCP infrastructure.
-* Good, because it provides strong microVM per-session isolation and sandbox lifecycle management out of the box, avoiding the engineering overhead of building custom orchestration (Option 3).
+* Good, because it provides strong microVM per-session isolation and sandbox lifecycle management (including pause/resume) out of the box, avoiding the engineering overhead of building custom orchestration (Option 3).
 * Good, because it avoids the $90k/year minimum vendor fee of E2B BYOC and per-sandbox markup of E2B Cloud.
 * Good, because it is easier to manage and more feature-rich compared to other open-source alternatives (Agent Substrate, OpenSandbox).
 * Good, because it fits our concurrency target (<100 sessions) and supports both one-shot jobs and future chat workflows.
-* Bad, because it does not include E2B's built-in proxy management, so we must build our own solution for credential protection (scoped API keys and/or a custom proxy for Vertex AI, Langfuse, and DB access).
+* Bad, because it does not include E2B's built-in proxy management, so we must implement our own credential protection strategy (rotating least-privilege keys or an internal proxy for Vertex AI and Langfuse).
 * Bad, because it requires nested virtualization, which rules out GKE Autopilot and limits us to specific GCP VM machine types—putting VM patching, scaling, and baseline idle costs on our team.
+* Bad, because Embed's ~800 MB template build disk requires a two-stage Docker-image-to-E2B-template build workaround.
 * Bad, because self-hosted/embed features may lag behind E2B's commercial Cloud and BYOC offerings.
 
 ### Option 10: E2B Cloud and E2B BYOC
@@ -236,6 +249,13 @@ Hosting agent sandboxes on national lab on-premises infrastructure (LBNL or PNNL
 
 ## More Information
 
-* **Status:** {Update with current status of the E2B Embed GCP VM PoC — previously had a local Kubernetes PoC covering session lifecycle, network lockdown, and credential checks for a single user/session.}
+* **Current Implementation Status (PR #198 — `148-containerize-our-agent`):**
+  * **Done / Working:** Self-hosted E2B Embed running on a GCP VM with nested virtualization; two-stage Docker → E2B versioned template pipeline (`docker/e2b-agent-base.Dockerfile`, `scripts/deploy_e2b_dev.sh`, `scripts/e2b_template.py`) with warmed ENVO cache and `.dockerignore` secret hygiene; containerized FastAPI orchestrator service (`agent_service`) exposing `/healthz` and `/pipelines/{mapper, env-triad, recommendation, agentic}` with per-pipeline default-deny egress allowlists; local `nono` developer sandboxing docs; unit test suite (`tests/test_agent_service.py`).
+  * **In Progress / Next Steps:**
+    * Finalize Vertex AI and Langfuse credential isolation strategy (rotating least-privilege keys vs. internal VPC proxy) to replace the PoC pattern of passing the dedicated Vertex-only SA JSON and Langfuse key into sandboxes.
+    * Convert synchronous dev FastAPI endpoints to the async job-ID/polling pattern and implement pause/resume with ~30-minute sandbox lifespans.
+    * Wire up user authentication and per-submission authorization (including shared submissions) and run multi-user concurrent isolation tests.
+    * Track E2B bug report regarding Embed's ~800 MB template build disk limit.
+* **Pull Request:** <https://github.com/microbiomedata/nmdc-metadata-suggestor-ai-tool/pull/198>
 * **Team agreement:** {names / date}
 * **Related decisions:** {links}
